@@ -9,11 +9,28 @@
 
 ## 核心策略（v2）
 
-1. **每小时自动巡检**：Actions 每小时（`37 * * * *`）查询双节点实例状态、运行时长及 CDT 已用流量。
+1. **每小时自动巡检**：Actions 每小时（`37 * * * *`）查询双节点实例状态、运行时长及 CDT 已用流量；遇到 `Starting` / `Stopping` 过渡状态会自动等待稳定后再评估。
 2. **1~6 小时流量均衡轮换**：单机至少运行 `1` 小时（`MIN_RUN_HOURS=1`）、最多连续运行 `6` 小时（`MAX_RUN_HOURS=6`）；在 `1~6h` 窗口内，如果当前运行节点流量落后或仍处于追平中则继续运行，当运行节点流量追平并领先待机节点达到阈值（默认 `BALANCE_THRESHOLD_GB=0.5` GB）或到达 `6` 小时上限时才切换。（内置 `CRON_JITTER_MINUTES=10` 分钟调度抖动容忍；双机同状态且流量相等或未知时按时间窗口奇偶进行确定性纠偏或冷启动。）
 3. **单节点超限保活（修复双停 Bug）**：若一台机器流量达到阈值（默认 `180GB`），仅对该超限节点启用安全组 `DROP ALL` 并关机保护；另一台未超限节点**保持运行（不再被误关机）**，直到其也达到阈值。
 4. **双机超限熔断与自动恢复**：当两台都达到阈值时，双双启用安全组保护并关机；下个计费周期 CDT 用量清零后自动冷启动恢复服务（自动恢复安全组放行并开机）。
-5. **防误停与高可用**：开机失败（如无库存/超时）自动中止切换并保留原运行节点；安全组自动自愈（正常节点保持放行，超限节点保持阻断）；支持 `workflow_dispatch` 手动演练（`dry_run`）和强制切换（`force_switch`）。
+5. **防误停与高可用**：
+   - 目标节点开机失败（如无库存/超时）**或安全组放行未就绪**时，均会自动中止关闭原运行节点并推送告警，避免断服或断网；
+   - 单机/双机超限保护具备故障隔离能力（即使保活节点启动失败或另一节点操作异常，超限节点仍会独立完成安全组阻断与关机）；
+   - 安全组规则自动自愈（正常节点保持放行，超限节点保持 `DROP ALL` 阻断）；
+   - CDT 查询支持 3 次指数退避重试，失败且无回退值时记入告警（即使在 `TG_NOTIFY_MODE=changes_only` 下也会立即推送通知）；
+   - 支持 `workflow_dispatch` 手动演练（`dry_run`）和强制切换（`force_switch`）。
+
+### 决策场景速查表
+
+| 当前状态与流量条件 | 决策动作 | 处理结果 |
+|---|---|---|
+| 正常运行未满 `1h`（扣减 `10m` 抖动后 `< 50m`） | `HOLD` | 保持当前节点运行，避免频繁启停 |
+| `1~6h` 窗口内，运行节点流量落后或领先 `< 0.5GB` | `HOLD` | 继续运行以追平待机节点流量（夜间空载不无效轮换） |
+| `1~6h` 窗口内，运行节点流量领先 `≥ 0.5GB` 或运行满 `6h`（含抖动容差） | `SWITCH` | 先开机并确认新节点安全组放行就绪，再关闭原节点 |
+| 任一节点流量 `≥ 180GB`（另一节点未超限） | `SINGLE_SURVIVOR` | 仅对超限节点 `DROP ALL` + 关机，**保活**未超限节点继续运行 |
+| 双节点流量均 `≥ 180GB` | `DUAL_SHUTDOWN` | 双节点各自独立执行 `DROP ALL` + 关机熔断保护 |
+| 月初清零后双机均 `Stopped`（流量 `< 180GB`） | `COLD_START` | 自动选择低流量节点冷启动并恢复安全组放行 |
+| 异常情况导致双机同时 `Running`（流量 `< 180GB`） | `DUAL_RUNNING_FIX` | 保留低流量节点运行并放行安全组，关闭高流量节点 |
 
 ---
 
@@ -168,7 +185,7 @@ v2 采用移动端友好的 **Telegram HTML 卡片排版**（不再使用整块 
 - **可折叠执行明细**：使用 `<blockquote expandable>` 收纳 `📝 决策与执行记录`，日常推送简洁清爽，点击即可展开完整步骤日志。
 - **降噪与高可靠投递**：支持 `TG_NOTIFY_MODE=changes_only` 与 `TG_SILENT_HOLD=true`；当遇到网络波动、HTTP 429/5xx 时自动退避重试，若 Telegram 返回 HTML 解析 HTTP 400 会自动降级为纯文本重试。
 
-推送效果示例：
+推送效果示例（正常切换 `SWITCH`）：
 
 > 🔄 **Aliyun ECS 流量均衡切换**  
 > 🕒 `2026-12-14 09:37:12 CST` | 阈值 **180 GB** | 轮换 **1~6h**  
@@ -184,6 +201,26 @@ v2 采用移动端友好的 **Telegram HTML 卡片排版**（不再使用整块 
 > • 实例 ID: `i-def456`  
 > • 公网 IP: `47.xx.xx.xx`  
 > • 安全组: `sg-xxxxxx` · 🟢 放行  
+>  
+> ▸ 📝 **决策与执行记录**（可点击展开）
+
+单节点超限保活示例（`SINGLE_SURVIVOR`）：
+
+> ⚠️ **Aliyun ECS 单节点超额保活**  
+> 🕒 `2026-12-14 09:37:12 CST` | 阈值 **180 GB** | 轮换 **1~6h**  
+>  
+> 📊 **节点流量与状态**  
+> 🔴 **国内站** `cn-hongkong` · 超限停机  
+> `▓▓▓▓▓▓▓▓▓▓` **100.7%** (181.20 / 180 GB · 超限 +1.20 GB)  
+> 🟢 **国际站** `ap-southeast-1` · 运行中 · 已运行 8h 12m (单节点保活)  
+> `▓▓▓░░░░░░░` **35.0%** (63.00 / 180 GB · 剩余 117.00 GB)  
+> ⚖️ CN 181.20 GB 已超限，INTL 63.00 GB 单节点保活运行中  
+>  
+> 🖥️ **当前在线节点 · 国际站**  
+> • 实例 ID: `i-def456`  
+> • 公网 IP: `47.xx.xx.xx`  
+> • 安全组: `sg-intl` · 🟢 放行  
+> 🛡️ **超限保护节点 · 国内站**: `i-abc123` · 安全组 `sg-cn` · 🔒 阻断  
 >  
 > ▸ 📝 **决策与执行记录**（可点击展开）
 
@@ -227,7 +264,7 @@ pip install -r requirements.txt
 
 ### 6.2 运行离线单元测试与语法检查
 
-`scripts/models.py`、`scripts/strategy.py`、`scripts/notifier.py` 及离线测试套件支持零三方依赖运行：
+全部 `scripts/*.py` 与 4 个测试文件（共 49 个单元测试）支持在无三方依赖的离线环境中直接运行（`aliyun_client.py` 与 `notifier.py` 均内置优雅依赖降级，且离线兜底 `ClientException` 与真实 SDK 关键字参数签名对齐），也可在安装 `requirements.txt` 后运行完整 SDK 兼容验证（与 `.github/workflows/ci.yml` 的两阶段检查一致）：
 
 ```bash
 python -m py_compile scripts/__init__.py scripts/models.py scripts/strategy.py scripts/aliyun_client.py scripts/notifier.py scripts/ecs_switch.py
@@ -313,13 +350,23 @@ python scripts/ecs_switch.py \
 
 ### 7.4 为什么到了切换条件却保留了原运行节点？
 
-当目标待机节点开机失败（例如售罄/库存不足、启动超时或云端异常）时，脚本会**自动中止关闭原运行节点**并推送告警，避免出现双机同时不可用的情况。你也可以通过 `workflow_dispatch` 开启 `dry_run` 排查评估状态，或确认可用后用 `force_switch` 手动切换。
+当目标待机节点开机失败（例如售罄/库存不足、启动超时或云端异常）**或其安全组放行（`OPEN`）未就绪**时，脚本会**自动中止关闭原运行节点**并推送告警，避免出现双机同时不可用或新节点无法访问的情况。你也可以通过 `workflow_dispatch` 开启 `dry_run` 排查评估状态，或确认可用后用 `force_switch` 手动切换。
+
+### 7.5 CDT 流量查询失败会怎样？
+
+- 脚本在查询 `ListCdtInternetTraffic` 时会自动进行 **3 次指数退避重试**；
+- 若重试后仍失败，会尝试读取可选环境变量 `CN_TRAFFIC_USAGE` / `INTL_TRAFFIC_USAGE` 作为回退值，并在执行记录中输出精确错误；
+- 若既查询失败又未配置回退值，该节点流量记为未知，策略会保持当前节点运行并等待 `MAX_RUN_HOURS`（若连运行时长也未知则回退时间窗口奇偶策略），同时**显式记入告警并推送 Telegram**（即使开启 `TG_NOTIFY_MODE=changes_only` 也不会静默忽略）；
+- 若长期出现 `Forbidden` 类错误，请确认 AccessKey 已授予 `cdt:ListCdtInternetTraffic` 权限。
 
 ---
 
 ## 8. 安全建议
 
-- 给 AK/SK 最小权限（仅允许必要的 ECS 实例启停/查询、安全组读写与 CDT 流量读取）
+- 给 AK/SK 配置最小化 RAM 权限，建议仅开放以下必要操作：
+  - ECS 查询与启停：`ecs:DescribeInstances`、`ecs:DescribeInstanceStatus`、`ecs:StartInstance`、`ecs:StopInstance`
+  - 安全组查询与放行/阻断：`ecs:DescribeSecurityGroupAttribute`、`ecs:AuthorizeSecurityGroup`、`ecs:RevokeSecurityGroup`
+  - CDT 流量读取：`cdt:ListCdtInternetTraffic`
 - 不要把 AK/SK 写入仓库文件
 - 仅通过 GitHub Secrets 管理敏感凭据（策略类非敏感参数可放到 Variables）
 - 定期轮换 AccessKey
@@ -341,7 +388,12 @@ python scripts/ecs_switch.py \
 │   ├── aliyun_client.py            # 阿里云 ECS / 安全组 / CDT 流量查询与重试封装
 │   ├── notifier.py                 # Telegram HTML 通知、降噪控制与 GitHub Step Summary
 │   └── ecs_switch.py               # 主流程编排、防误停切换执行与 CLI 入口
-├── tests/                          # 离线单元测试（策略 / 解析 / 通知 / 客户端容错）
+├── tests/
+│   ├── __init__.py
+│   ├── test_strategy.py            # 1~6h 流量均衡、单机保活、双机熔断与解析校验测试
+│   ├── test_aliyun_client.py       # 阿里云客户端、幂等启停、安全组与 CDT 重试测试
+│   ├── test_notifier.py            # Telegram HTML 排版、4096 限制、降级重试与推送策略测试
+│   └── test_ecs_switch.py          # 主流程编排、防断服保护、演练模式与入口异常测试
 ├── requirements.txt
 └── README.md
 ```
