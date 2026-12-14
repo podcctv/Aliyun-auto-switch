@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/*'
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+
+      - name: Run syntax checks and offline unit tests
+        run: |
+          python -m py_compile scripts/__init__.py scripts/models.py scripts/strategy.py scripts/aliyun_client.py scripts/notifier.py scripts/ecs_switch.py
+          python -m unittest discover -s tests -v
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify CLI and run unit tests with SDK dependencies
+        run: |
+          python scripts/ecs_switch.py --help
+          python -m unittest discover -s tests -v

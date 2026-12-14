@@ -4,11 +4,27 @@ on:
   schedule:
     - cron: '37 * * * *'
   workflow_dispatch:
+    inputs:
+      force_switch:
+        description: '强制切换节点（忽略最小轮换间隔与均衡差值，仍遵守流量阈值保护）'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: '仅演练评估并推送报告，不执行真实开关机或安全组变更'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ecs-auto-switch
+  cancel-in-progress: false
 
 jobs:
   switch:
     environment: env
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -17,6 +33,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
@@ -75,6 +92,16 @@ jobs:
           ALIYUN_CDT_SECURITY_GROUP_STATUS: ${{ secrets.ALIYUN_CDT_SECURITY_GROUP_STATUS }}
           CN_TRAFFIC_USAGE: ${{ secrets.CN_TRAFFIC_USAGE }}
           INTL_TRAFFIC_USAGE: ${{ secrets.INTL_TRAFFIC_USAGE }}
-          TRAFFIC_LIMIT_GB: ${{ secrets.TRAFFIC_LIMIT_GB }}
+          TRAFFIC_LIMIT_GB: ${{ vars.TRAFFIC_LIMIT_GB || secrets.TRAFFIC_LIMIT_GB }}
+          MIN_RUN_HOURS: ${{ vars.MIN_RUN_HOURS || secrets.MIN_RUN_HOURS }}
+          MAX_RUN_HOURS: ${{ vars.MAX_RUN_HOURS || secrets.MAX_RUN_HOURS }}
+          BALANCE_THRESHOLD_GB: ${{ vars.BALANCE_THRESHOLD_GB || secrets.BALANCE_THRESHOLD_GB }}
+          CRON_JITTER_MINUTES: ${{ vars.CRON_JITTER_MINUTES || secrets.CRON_JITTER_MINUTES }}
+          CN_NODE_NAME: ${{ vars.CN_NODE_NAME || secrets.CN_NODE_NAME }}
+          INTL_NODE_NAME: ${{ vars.INTL_NODE_NAME || secrets.INTL_NODE_NAME }}
+          TG_NOTIFY_MODE: ${{ vars.TG_NOTIFY_MODE || secrets.TG_NOTIFY_MODE }}
+          TG_SILENT_HOLD: ${{ vars.TG_SILENT_HOLD || secrets.TG_SILENT_HOLD }}
+          FORCE_SWITCH: ${{ github.event.inputs.force_switch || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: |
           python scripts/ecs_switch.py
