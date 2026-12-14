@@ -28,12 +28,12 @@ from scripts.models import (
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 
 _ACTION_HEADERS: dict[DecisionAction, tuple[str, str]] = {
-    DecisionAction.SWITCH: ("🔄", "Aliyun ECS 流量均衡切换"),
-    DecisionAction.HOLD: ("✅", "Aliyun ECS 保持当前节点"),
-    DecisionAction.COLD_START: ("🚀", "Aliyun ECS 节点冷启动"),
-    DecisionAction.DUAL_RUNNING_FIX: ("🛠️", "Aliyun ECS 双开自动纠偏"),
-    DecisionAction.SINGLE_SURVIVOR: ("⚠️", "Aliyun ECS 单节点超额保活"),
-    DecisionAction.DUAL_SHUTDOWN: ("🚨", "Aliyun ECS 双机流量超限已关机"),
+    DecisionAction.SWITCH: ("🔄", "ECS 流量均衡切换"),
+    DecisionAction.HOLD: ("✅", "ECS 巡检 · 保持运行"),
+    DecisionAction.COLD_START: ("🚀", "ECS 节点冷启动"),
+    DecisionAction.DUAL_RUNNING_FIX: ("🛠️", "ECS 双开纠偏"),
+    DecisionAction.SINGLE_SURVIVOR: ("⚠️", "ECS 单节点超额保活"),
+    DecisionAction.DUAL_SHUTDOWN: ("🚨", "ECS 双机超限 · 全部关机"),
 }
 
 
@@ -54,14 +54,14 @@ def _truncate_raw(text: str, max_chars: int) -> str:
 
 
 def build_progress_bar(usage_gb: float | None, limit_gb: float, width: int = 10) -> str:
-    """构建 Unicode 流量进度条（▓ 已用 / ░ 剩余）。"""
+    """构建 Unicode 流量进度条（▰ 已用 / ▱ 剩余）。"""
     if width <= 0:
         return ""
     if usage_gb is None or limit_gb <= 0:
-        return "░" * width
+        return "▱" * width
     ratio = max(0.0, min(1.0, float(usage_gb) / float(limit_gb)))
     filled = min(width, max(0, int(ratio * width)))
-    return "▓" * filled + "░" * (width - filled)
+    return "▰" * filled + "▱" * (width - filled)
 
 
 def _is_node_over_limit(node: NodeState, policy: PolicyConfig) -> bool:
@@ -126,8 +126,8 @@ def _format_sg_badge_plain(sg_status: SecurityGroupRuleStatus | None) -> str:
 
 def _format_header_parts(report: ExecutionReport) -> tuple[str, str]:
     if not report.success:
-        return "❌", "Aliyun ECS 轮换异常"
-    return _ACTION_HEADERS.get(report.decision.action, ("ℹ️", "Aliyun ECS 状态报告"))
+        return "❌", "ECS 自动轮换异常"
+    return _ACTION_HEADERS.get(report.decision.action, ("ℹ️", "ECS 状态报告"))
 
 
 def _format_node_status_text(node: NodeState, is_over: bool) -> str:
@@ -164,20 +164,18 @@ def _format_node_html_lines(
     if status == "Running":
         uptime_str = _esc(format_duration(node.uptime_seconds))
         if action == DecisionAction.SINGLE_SURVIVOR:
-            uptime_badge = f" · 已运行 {uptime_str} (单节点保活)"
+            uptime_badge = f" <i>(保活 · {uptime_str})</i>"
         else:
-            uptime_badge = f" · 已运行 {uptime_str} / {policy.max_run_hours:g}h"
+            uptime_badge = f" <i>(已运行 {uptime_str} / {policy.max_run_hours:g}h)</i>"
 
-    line1 = (
-        f"{icon} <b>{_esc(node.config.name)}</b> "
-        f"<code>{_esc(node.config.region_id)}</code> · {status_text}{uptime_badge}"
-    )
+    line1 = f"{icon} <b>{_esc(node.config.name)}</b> · {status_text}{uptime_badge}"
 
     if node.usage_gb is None:
         bar = build_progress_bar(None, policy.traffic_limit_gb)
         err = node.usage_error.strip()
-        error_hint = f"：{_esc(_truncate_raw(err, 120))}" if err else ""
-        line2 = f"<code>{bar}</code> <b>N/A</b> (查询失败{error_hint})"
+        error_hint = f"：{_esc(_truncate_raw(err, 90))}" if err else ""
+        line2 = f"{bar}  <b>N/A</b>"
+        line3 = f"查询失败{error_hint}"
     else:
         bar = build_progress_bar(node.usage_gb, policy.traffic_limit_gb)
         pct = (node.usage_gb / policy.traffic_limit_gb * 100.0) if policy.traffic_limit_gb > 0 else 0.0
@@ -187,12 +185,10 @@ def _format_node_html_lines(
         else:
             over_gb = node.usage_gb - policy.traffic_limit_gb
             remain_or_over_str = f"超限 +{over_gb:.2f} GB" if over_gb > 0 else "已达阈值"
-        line2 = (
-            f"<code>{bar}</code> <b>{pct:.1f}%</b> "
-            f"({usage_str} / {policy.traffic_limit_gb:g} GB · {remain_or_over_str})"
-        )
+        line2 = f"{bar}  <b>{pct:.1f}%</b>"
+        line3 = f"已用 <b>{usage_str}</b> / {policy.traffic_limit_gb:g} GB · {remain_or_over_str}"
 
-    return [line1, line2]
+    return [line1, line2, line3]
 
 
 def _resolve_balance_summary(report: ExecutionReport) -> str:
@@ -209,6 +205,58 @@ def _resolve_balance_summary(report: ExecutionReport) -> str:
             return f"{report.cn_state.config.name}比{report.intl_state.config.name}多 {diff:.2f} GB"
         return f"{report.intl_state.config.name}比{report.cn_state.config.name}多 {abs(diff):.2f} GB"
     return report.decision.reason.strip()
+
+
+def _resolve_traffic_note_html(report: ExecutionReport) -> str:
+    policy = report.policy
+    action = report.decision.action
+    nodes_by_key = {
+        report.cn_state.config.key: report.cn_state,
+        report.intl_state.config.key: report.intl_state,
+    }
+
+    if action == DecisionAction.DUAL_SHUTDOWN:
+        return f"🛑 双机均已达 {policy.traffic_limit_gb:g} GB 阈值，待下个计费周期清零后自动恢复"
+
+    if action == DecisionAction.SINGLE_SURVIVOR:
+        survivor = nodes_by_key.get(report.decision.target_on_key or "")
+        if survivor is not None:
+            return f"💡 {_esc(survivor.config.name)}将持续在线，直至达到 {policy.traffic_limit_gb:g} GB 阈值"
+
+    cn_usage = report.cn_state.usage_gb
+    intl_usage = report.intl_state.usage_gb
+    if cn_usage is not None and intl_usage is not None:
+        diff = abs(cn_usage - intl_usage)
+        if diff < 1e-6:
+            return f"⚖️ 双节点流量持平（各 {cn_usage:.2f} GB）"
+        leader = report.cn_state if cn_usage > intl_usage else report.intl_state
+        trailer = report.intl_state if cn_usage > intl_usage else report.cn_state
+        if action == DecisionAction.SWITCH and report.decision.target_on_key == trailer.config.key:
+            return f"⚖️ {_esc(leader.config.name)}领先 {diff:.2f} GB，已切至{_esc(trailer.config.name)}"
+        if action == DecisionAction.HOLD and report.decision.target_on_key == trailer.config.key:
+            return f"⚖️ {_esc(trailer.config.name)}落后 {diff:.2f} GB，继续运行追平"
+        return f"⚖️ 差值 {diff:.2f} GB（{_esc(leader.config.name)}领先 · 阈值 {policy.balance_threshold_gb:g} GB）"
+
+    summary = _resolve_balance_summary(report)
+    return f"⚖️ {_esc(_truncate_raw(summary, 140))}" if summary else ""
+
+
+def _prepare_telegram_logs(action_logs: list[str], fallback_reason: str) -> list[str]:
+    """提炼供 Telegram 折叠区展示的精简日志（过滤策略参数噪音与冗长前缀）。"""
+    raw_logs = [str(item).strip() for item in action_logs if str(item).strip()]
+    if not raw_logs:
+        return [fallback_reason.strip() or "无执行记录"]
+
+    cleaned: list[str] = []
+    for line in raw_logs:
+        if line.startswith("🔍 策略:") or line.startswith("⚖️ 均衡:"):
+            continue
+        formatted = re.sub(r"^🧠\s*决策\s*\[[^\]]+\]:\s*", "🧠 ", line)
+        formatted = re.sub(r"^(⚡|✅|ℹ️)\s*动作:\s*", r"\1 ", formatted)
+        formatted = re.sub(r"^🛡️\s*安全组:\s*", "🛡️ ", formatted)
+        cleaned.append(formatted)
+
+    return cleaned if cleaned else raw_logs
 
 
 def _fit_escaped_single_line(prefix_num: str, raw_line: str, max_len: int) -> str:
@@ -241,11 +289,9 @@ def _build_expandable_logs_block(
     fallback_reason: str,
     max_len: int,
 ) -> str:
-    raw_logs = [str(item) for item in action_logs if str(item).strip()]
-    if not raw_logs:
-        raw_logs = [fallback_reason.strip() or "无执行记录"]
+    raw_logs = _prepare_telegram_logs(action_logs, fallback_reason)
 
-    open_tag = "<blockquote expandable>📝 <b>决策与执行记录</b>\n"
+    open_tag = "<blockquote expandable>📝 <b>执行记录</b>\n"
     close_tag = "\n</blockquote>"
     overhead = len(open_tag) + len(close_tag)
 
@@ -323,13 +369,14 @@ def format_report_message(report: ExecutionReport) -> str:
     else:
         header = f"{icon} <b>{_esc(title)}</b>"
 
-    meta_line = (
-        f"🕒 <code>{report.now:%Y-%m-%d %H:%M:%S} CST</code> | "
-        f"阈值 <b>{policy.traffic_limit_gb:g} GB</b> | "
-        f"轮换 <b>{policy.min_run_hours:g}~{policy.max_run_hours:g}h</b>"
-    )
+    meta_parts = [
+        f"{report.now:%Y-%m-%d %H:%M} CST",
+        f"阈值 {policy.traffic_limit_gb:g} GB",
+        f"轮换 {policy.min_run_hours:g}~{policy.max_run_hours:g}h",
+    ]
     if policy.force_switch:
-        meta_line += " | ⚡ 强制切换"
+        meta_parts.append("⚡ 强制切换")
+    meta_line = f"🕒 <i>{' · '.join(meta_parts)}</i>"
 
     sections: list[str] = [f"{header}\n{meta_line}"]
 
@@ -337,41 +384,51 @@ def format_report_message(report: ExecutionReport) -> str:
         warning_text = report.warning.strip() or "目标节点开机失败，已自动保留原运行节点继续服务"
         sections.append(f"⚠️ <b>告警：</b>{_esc(_truncate_raw(warning_text, 250))}")
 
-    traffic_lines = ["📊 <b>节点流量与状态</b>"]
-    traffic_lines.extend(_format_node_html_lines(report.cn_state, policy, report.decision.action))
-    traffic_lines.extend(_format_node_html_lines(report.intl_state, policy, report.decision.action))
-    balance_summary = _resolve_balance_summary(report)
-    if balance_summary:
-        traffic_lines.append(f"⚖️ {_esc(_truncate_raw(balance_summary, 200))}")
-    sections.append("\n".join(traffic_lines))
+    traffic_blocks = [
+        "\n".join(_format_node_html_lines(report.cn_state, policy, report.decision.action)),
+        "\n".join(_format_node_html_lines(report.intl_state, policy, report.decision.action)),
+    ]
+    traffic_section_lines = ["📊 <b>流量监控</b>", "\n\n".join(traffic_blocks)]
+    traffic_note = _resolve_traffic_note_html(report)
+    if traffic_note:
+        traffic_section_lines.append(traffic_note)
+    sections.append("\n".join(traffic_section_lines))
 
     nodes = [report.cn_state, report.intl_state]
     running_nodes = [n for n in nodes if (n.snapshot.status or "").strip() == "Running"]
 
-    card_lines: list[str] = []
     if report.decision.action == DecisionAction.DUAL_SHUTDOWN or not running_nodes:
-        card_lines.append("🔒 <b>安全组保护状态</b>")
+        sg_blocks: list[str] = []
         for node in nodes:
             sg_id, sg_status = _resolve_sg_status(node, report.sg_statuses)
             badge = _format_sg_badge_html(sg_status)
-            card_lines.append(
-                f"• {_esc(node.config.name)}: <code>{_esc(node.config.instance_id)}</code> · "
-                f"<code>{_esc(sg_id)}</code> · {badge}"
+            sg_blocks.append(
+                "\n".join(
+                    [
+                        f"▸ <b>{_esc(node.config.name)}</b>  <i>{_esc(node.config.region_id)}</i>",
+                        f"  • 实例 ID：<code>{_esc(node.config.instance_id)}</code>",
+                        f"  • 安全组：<code>{_esc(sg_id)}</code>（{badge}）",
+                    ]
+                )
             )
+        sections.append("🔒 <b>安全组保护状态</b>\n\n" + "\n\n".join(sg_blocks))
     else:
         if report.decision.target_on_key:
             running_nodes.sort(key=lambda n: n.config.key != report.decision.target_on_key)
+        detail_blocks: list[str] = []
         for active in running_nodes:
             sg_id, sg_status = _resolve_sg_status(active, report.sg_statuses)
             badge = _format_sg_badge_html(sg_status)
             ip_text = active.snapshot.public_ip.strip() if active.snapshot.public_ip else ""
-            card_lines.extend(
-                [
-                    f"🖥️ <b>当前在线节点 · {_esc(active.config.name)}</b>",
-                    f"• 实例 ID: <code>{_esc(active.config.instance_id)}</code>",
-                    f"• 公网 IP: <code>{_esc(ip_text or '待分配')}</code>",
-                    f"• 安全组: <code>{_esc(sg_id)}</code> · {badge}",
-                ]
+            detail_blocks.append(
+                "\n".join(
+                    [
+                        f"🖥️ <b>在线节点 · {_esc(active.config.name)}</b>  <i>{_esc(active.config.region_id)}</i>",
+                        f"• 公网 IP：<code>{_esc(ip_text or '待分配')}</code>",
+                        f"• 实例 ID：<code>{_esc(active.config.instance_id)}</code>",
+                        f"• 安全组：<code>{_esc(sg_id)}</code>（{badge}）",
+                    ]
+                )
             )
 
         node_by_key = {n.config.key: n for n in nodes}
@@ -381,13 +438,17 @@ def format_report_message(report: ExecutionReport) -> str:
                 continue
             off_sg, off_sg_status = _resolve_sg_status(off_node, report.sg_statuses)
             off_badge = _format_sg_badge_html(off_sg_status)
-            card_lines.append(
-                f"🛡️ <b>超限保护节点 · {_esc(off_node.config.name)}</b>: "
-                f"<code>{_esc(off_node.config.instance_id)}</code> · "
-                f"安全组 <code>{_esc(off_sg)}</code> · {off_badge}"
+            detail_blocks.append(
+                "\n".join(
+                    [
+                        f"🛡️ <b>熔断保护 · {_esc(off_node.config.name)}</b>  <i>{_esc(off_node.config.region_id)}</i>",
+                        f"• 实例 ID：<code>{_esc(off_node.config.instance_id)}</code>",
+                        f"• 安全组：<code>{_esc(off_sg)}</code>（{off_badge}）",
+                    ]
+                )
             )
 
-    sections.append("\n".join(card_lines))
+        sections.append("\n\n".join(detail_blocks))
 
     prefix = "\n\n".join(sections)
     if len(prefix) > TELEGRAM_MAX_MESSAGE_LENGTH:

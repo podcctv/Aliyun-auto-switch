@@ -156,15 +156,15 @@ def _make_report(
 
 class TestProgressBar(unittest.TestCase):
     def test_progress_bar_variants(self) -> None:
-        self.assertEqual(notifier.build_progress_bar(0.0, 180.0), "░░░░░░░░░░")
-        self.assertEqual(notifier.build_progress_bar(90.0, 180.0), "▓▓▓▓▓░░░░░")
-        self.assertEqual(notifier.build_progress_bar(180.0, 180.0), "▓▓▓▓▓▓▓▓▓▓")
-        self.assertEqual(notifier.build_progress_bar(240.0, 180.0), "▓▓▓▓▓▓▓▓▓▓")
-        self.assertEqual(notifier.build_progress_bar(-5.0, 180.0), "░░░░░░░░░░")
-        self.assertEqual(notifier.build_progress_bar(None, 180.0), "░░░░░░░░░░")
-        self.assertEqual(notifier.build_progress_bar(50.0, 0.0), "░░░░░░░░░░")
-        self.assertEqual(notifier.build_progress_bar(50.0, -1.0), "░░░░░░░░░░")
-        self.assertEqual(notifier.build_progress_bar(45.0, 180.0, width=8), "▓▓░░░░░░")
+        self.assertEqual(notifier.build_progress_bar(0.0, 180.0), "▱▱▱▱▱▱▱▱▱▱")
+        self.assertEqual(notifier.build_progress_bar(90.0, 180.0), "▰▰▰▰▰▱▱▱▱▱")
+        self.assertEqual(notifier.build_progress_bar(180.0, 180.0), "▰▰▰▰▰▰▰▰▰▰")
+        self.assertEqual(notifier.build_progress_bar(240.0, 180.0), "▰▰▰▰▰▰▰▰▰▰")
+        self.assertEqual(notifier.build_progress_bar(-5.0, 180.0), "▱▱▱▱▱▱▱▱▱▱")
+        self.assertEqual(notifier.build_progress_bar(None, 180.0), "▱▱▱▱▱▱▱▱▱▱")
+        self.assertEqual(notifier.build_progress_bar(50.0, 0.0), "▱▱▱▱▱▱▱▱▱▱")
+        self.assertEqual(notifier.build_progress_bar(50.0, -1.0), "▱▱▱▱▱▱▱▱▱▱")
+        self.assertEqual(notifier.build_progress_bar(45.0, 180.0, width=8), "▰▰▱▱▱▱▱▱")
 
 
 class TestReportFormatting(unittest.TestCase):
@@ -238,8 +238,9 @@ class TestReportFormatting(unittest.TestCase):
         )
         msg = notifier.format_report_message(report)
         self.assertIn("安全组保护状态", msg)
-        self.assertNotIn("当前在线节点", msg)
+        self.assertNotIn("在线节点", msg)
         self.assertIn("🔒 阻断", msg)
+        self.assertIn("待下个计费周期清零后自动恢复", msg)
 
     def test_single_survivor_shows_both_online_survivor_and_protected_node(self) -> None:
         report = _make_report(
@@ -257,10 +258,38 @@ class TestReportFormatting(unittest.TestCase):
             },
         )
         msg = notifier.format_report_message(report)
-        self.assertIn("当前在线节点 · 国际站", msg)
-        self.assertIn("超限保护节点 · 国内站", msg)
+        self.assertIn("在线节点 · 国际站", msg)
+        self.assertIn("熔断保护 · 国内站", msg)
         self.assertIn("🔒 阻断", msg)
         self.assertIn("🟢 放行", msg)
+        self.assertIn("国际站将持续在线，直至达到 180 GB 阈值", msg)
+
+    def test_telegram_expandable_logs_filter_redundant_policy_noise(self) -> None:
+        report = _make_report(
+            action=DecisionAction.SINGLE_SURVIVOR,
+            cn_status="Stopped",
+            intl_status="Running",
+            cn_usage=190.0,
+            intl_usage=10.0,
+            target_on_key="intl",
+            target_off_key="cn",
+            protected_keys=("cn",),
+            action_logs=[
+                "🔍 策略: 阈值 180 GB | 轮换 1~6h | dry_run=False | force_switch=False",
+                "🧠 决策 [SINGLE_SURVIVOR]: 国内站超限，国际站保活",
+                "⚖️ 均衡: CN 190.00 GB 已超限",
+                "⚡ 动作: 保活节点 国际站 (INTL) 已开机",
+                "✅ 结果: CN=Stopped | INTL=Running | state_changed=True",
+            ],
+        )
+        tg_msg = notifier.format_report_message(report)
+        self.assertNotIn("dry_run=False", tg_msg)
+        self.assertNotIn("⚖️ 均衡:", tg_msg)
+        self.assertIn("1. 🧠 国内站超限，国际站保活", tg_msg)
+        self.assertIn("2. ⚡ 保活节点 国际站 (INTL) 已开机", tg_msg)
+        # Console log and Step Summary retain full raw logs
+        self.assertIn("dry_run=False", notifier.format_console_log(report))
+        self.assertIn("dry_run=False", notifier.format_step_summary(report))
 
     def test_html_escaping_in_node_names_errors_and_logs(self) -> None:
         payload = "<script>alert('xss')</script> & >"
