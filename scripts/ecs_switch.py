@@ -609,7 +609,7 @@ if __name__ == "__main__":
     except ReportedExecutionError as exc:
         raise RuntimeError(str(exc)) from exc
     except aliyun_client.ClientException as exc:
-        message = str(exc)
+        message = f"{getattr(exc, 'code', '') or ''} {getattr(exc, 'message', '') or ''} {exc}"
         if "InvalidCredentials" in message:
             error_text = (
                 "ECS 自动轮换失败: AccessKey 无效。请检查 CN_* / INTL_* 的 AK/SK 是否为真实值，"

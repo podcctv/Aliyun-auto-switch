@@ -98,21 +98,27 @@ class TestAliyunClient(unittest.TestCase):
     def test_start_and_stop_instance_idempotency(self) -> None:
         client = MagicMock()
         client.start_instance.side_effect = aliyun_client.ClientException(
-            "IncorrectInstanceStatus: instance is Starting"
+            code="IncorrectInstanceStatus",
+            message="instance is Starting",
         )
         aliyun_client.start_instance(client, _cfg())  # Should not raise
 
-        client.start_instance.side_effect = aliyun_client.ClientException("OperationDenied.NoStock")
+        client.start_instance.side_effect = aliyun_client.ClientException(
+            code="OperationDenied.NoStock",
+            message="NoStock",
+        )
         with self.assertRaises(aliyun_client.ClientException):
             aliyun_client.start_instance(client, _cfg())
 
         client.stop_instance.side_effect = aliyun_client.ClientException(
-            "IncorrectInstanceStatus: instance is Stopping"
+            code="IncorrectInstanceStatus",
+            message="instance is Stopping",
         )
         aliyun_client.stop_instance(client, _cfg())  # Should not raise
 
         client.stop_instance.side_effect = aliyun_client.ClientException(
-            "IncorrectInstanceStatus: instance is Stopped"
+            code="IncorrectInstanceStatus",
+            message="instance is Stopped",
         )
         aliyun_client.stop_instance(client, _cfg())  # Should not raise
 

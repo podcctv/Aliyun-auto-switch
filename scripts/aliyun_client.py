@@ -30,6 +30,24 @@ except ImportError:  # pragma: no cover - offline test environments without SDK
     class ClientException(Exception):  # type: ignore[no-redef]
         """Fallback ClientException when Aliyun Tea OpenAPI SDK is not installed."""
 
+        def __init__(
+            self,
+            *,
+            code: str | None = None,
+            message: str | None = None,
+            status_code: int | None = None,
+            **kwargs: Any,
+        ) -> None:
+            self.code = code
+            self.message = message
+            self.status_code = status_code
+            parts = [p for p in (code, message) if p]
+            super().__init__(": ".join(parts) if parts else "")
+
+
+def _client_exception_text(exc: Exception) -> str:
+    return f"{getattr(exc, 'code', '') or ''} {getattr(exc, 'message', '') or ''} {exc}"
+
 
 try:
     from aliyunsdkcore.client import AcsClient
@@ -200,7 +218,7 @@ def start_instance(client: Any, cfg: InstanceConfig) -> None:
     try:
         client.start_instance(req)
     except ClientException as exc:
-        message = str(exc)
+        message = _client_exception_text(exc)
         if "IncorrectInstanceStatus" in message and ("Starting" in message or "Running" in message):
             return
         raise
@@ -218,7 +236,7 @@ def stop_instance(client: Any, cfg: InstanceConfig) -> None:
     except ClientException as exc:
         # 幂等处理：实例已处于 Stopping 或 Stopped 时，重复关机会返回 IncorrectInstanceStatus。
         # 此时视为“关机流程已触发”，交给后续轮询等待最终进入 Stopped。
-        message = str(exc)
+        message = _client_exception_text(exc)
         if "IncorrectInstanceStatus" in message and ("Stopping" in message or "Stopped" in message):
             return
         raise

@@ -655,7 +655,10 @@ class TestMainEntrypoint(unittest.TestCase):
         with (
             patch.object(sys, "argv", [script_path]),
             patch.dict(os.environ, _base_env(), clear=True),
-            patch("scripts.aliyun_client.create_ecs_client", side_effect=aliyun_client.ClientException("InvalidCredentials: bad key")),
+            patch(
+                "scripts.aliyun_client.create_ecs_client",
+                side_effect=aliyun_client.ClientException(code="InvalidCredentials", message="bad key"),
+            ),
             patch("scripts.notifier.send_telegram") as mock_tg_err,
         ):
             with self.assertRaises(RuntimeError) as ctx:
